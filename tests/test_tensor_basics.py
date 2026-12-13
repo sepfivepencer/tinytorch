@@ -4,10 +4,10 @@ import pytest
 from tinytorch import Tensor
 
 
-def test_construct_from_list_is_float64():
+def test_construct_from_list_is_float32():
     t = Tensor([[1, 2], [3, 4]])
     assert t.shape == (2, 2)
-    assert t.dtype == np.float64
+    assert t.dtype == np.float32
     assert t.ndim == 2
     assert t.size == 4
 
@@ -66,3 +66,17 @@ def test_detach_cuts_graph():
     d = (a * 2).detach()
     assert not d.requires_grad
     assert d.is_leaf
+
+
+def test_float_arrays_keep_their_dtype():
+    assert Tensor(np.zeros(2, np.float64)).dtype == np.float64
+    assert Tensor(np.zeros(2, np.float32)).dtype == np.float32
+    assert Tensor(np.zeros(2, np.int64)).dtype == np.float32
+
+
+def test_float32_stays_float32_through_ops():
+    a = Tensor(np.ones(3, np.float32), requires_grad=True)
+    out = (a * 2.0 + 1.0).exp().sum() / 3
+    out.backward()
+    assert out.dtype == np.float32
+    assert a.grad.dtype == np.float32
