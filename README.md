@@ -1,6 +1,6 @@
 # TinyTorch
 
-[![CI](https://github.com/OWNER/tinytorch/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/tinytorch/actions/workflows/ci.yml)
+[![CI](https://github.com/sepfivepencer/tinytorch/actions/workflows/ci.yml/badge.svg)](https://github.com/sepfivepencer/tinytorch/actions/workflows/ci.yml)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
 A small deep learning framework written from scratch in Python + NumPy (with a C matrix
