@@ -13,6 +13,7 @@ dependencies = ["numpy>=1.26"]
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
 ref = ["torch"]  # reference only, used in tests
+examples = ["matplotlib>=3.8", "torch"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -27,3 +28,4 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "NPY", "N"]
+ignore = ["N812"]  # `import ... functional as F` is the PyTorch convention
