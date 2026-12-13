@@ -27,10 +27,17 @@ class Tensor:
     # Make `ndarray * Tensor` call Tensor.__rmul__ instead of NumPy's elementwise loop.
     __array_priority__ = 1000
 
-    def __init__(self, data, requires_grad: bool = False, dtype=np.float64):
+    def __init__(self, data, requires_grad: bool = False, dtype=None):
         if isinstance(data, Tensor):
             data = data.data
-        self.data: np.ndarray = np.array(data, dtype=dtype)
+        keep = isinstance(data, np.ndarray | np.generic)
+        arr = np.asarray(data)
+        if dtype is None:
+            # NumPy float arrays keep their precision (float64 for gradcheck); everything
+            # else (Python floats and lists, ints, bools) becomes float32 for training.
+            floating = np.issubdtype(arr.dtype, np.floating)
+            dtype = arr.dtype if keep and floating else np.float32
+        self.data: np.ndarray = np.array(arr, dtype=dtype)
         self.requires_grad: bool = requires_grad
         self.grad: np.ndarray | None = None
         self._parents: tuple[Tensor, ...] = ()
@@ -56,9 +63,13 @@ class Tensor:
             self.grad = np.zeros_like(self.data)
         self.grad += g
 
-    @staticmethod
-    def _lift(x) -> Tensor:
-        return x if isinstance(x, Tensor) else Tensor(x)
+    def _lift(self, x) -> Tensor:
+        """Wrap a constant. Python numbers take self's dtype so float32 stays float32."""
+        if isinstance(x, Tensor):
+            return x
+        if isinstance(x, Number):
+            return Tensor(np.asarray(x, dtype=self.dtype))
+        return Tensor(x)
 
     # ------------------------------------------------------------------ properties
     @property
