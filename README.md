@@ -17,7 +17,7 @@ parameters whose int8 weights run locally, eventually on a simulated chip (WakeC
 | Stage | What | Status |
 |---|---|---|
 | 1 | Tensor + reverse-mode autograd, numerical gradient checks | ✅ done |
-| 2 | Linear, Conv1d (im2col), ReLU, Softmax, cross-entropy, SGD, Adam, MNIST | ⏳ |
+| 2 | Linear, Conv1d (im2col), ReLU, Softmax, cross-entropy, SGD, Adam, MNIST | ✅ done |
 | 3 | Blocked GEMM in C (SIMD + threads), GFLOPS benchmark | ⏳ |
 | 4 | FFT + mel + MFCC, DS-CNN on Speech Commands, PCA via SVD, live demo | ⏳ |
 | 5 | Post-training int8 quantization, export for WakeChip | ⏳ |
@@ -39,7 +39,29 @@ loss.backward()
 print(x.grad, w.grad)
 ```
 
-## What stage 1 gives you
+## Training a model
+
+```python
+import tinytorch.nn as nn
+import tinytorch.nn.functional as F
+from tinytorch import Tensor, optim
+
+model = nn.Sequential(nn.Flatten(), nn.Linear(784, 128), nn.ReLU(), nn.Linear(128, 10))
+opt = optim.Adam(model.parameters(), lr=1e-3)
+for xb, yb in batches:
+    opt.zero_grad()
+    loss = F.cross_entropy(model(Tensor(xb)), yb)
+    loss.backward()
+    opt.step()
+```
+
+## What's inside
+
+Stage 2: `nn.Module` / `Parameter`, `Linear`, `Conv1d` (im2col, stride, padding, groups /
+depthwise), `ReLU`, `Softmax`, `Flatten`, `Sequential`, fused `cross_entropy`, and
+`SGD` (momentum, weight decay) + `Adam`, all matching PyTorch to 1e-10 in tests.
+
+Stage 1:
 
 - `Tensor` wrapping a NumPy array, with `+ - * / ** @`, `exp log tanh relu`,
   `sum mean max` (any axis), `reshape transpose`, and indexing.
@@ -49,14 +71,29 @@ print(x.grad, w.grad)
 - `gradcheck()`: every op is verified against central finite differences, and a small
   MLP is verified against PyTorch to 1e-10.
 
-## Charts
+## MNIST: TinyTorch vs PyTorch
 
-Training curves (stage 2) and GFLOPS vs NumPy (stage 3) will appear here.
+Same architecture, same initial weights, same mini-batches, 5 epochs of Adam:
+
+| model | params | TinyTorch | PyTorch |
+|---|---|---|---|
+| MLP 784-128-10 | 101,770 | **96.92%** | 96.91% |
+| depthwise-separable 1-D CNN | 38,890 | **96.98%** | 96.91% |
+
+![MNIST training curves](docs/img/mnist_curves.png)
+
+```bash
+pip install -e ".[dev,examples]"
+python examples/train_mnist.py --epochs 5
+```
+
+GFLOPS vs NumPy (stage 3) will appear here.
 
 ## Layout
 
 ```
-src/tinytorch/   framework code (tensor.py, autograd.py, gradcheck.py)
+src/tinytorch/   framework code (tensor, autograd, gradcheck, nn/, optim, data)
+examples/        training scripts (MNIST vs PyTorch)
 tests/           pytest suite, PyTorch used only as a reference
 docs/design.md   design decisions per stage
 notebooks/       reproducible walkthrough

@@ -89,13 +89,13 @@ packaging mistakes early and never accidentally import from the repo root.
 
 ```python
 class Tensor:
-    data: np.ndarray          # float64 in stage 1 (needed for gradcheck); float32 from stage 2
-    grad: np.ndarray | None   # same shape as data, filled by backward()
+    data: np.ndarray  # float64 in stage 1 (needed for gradcheck); float32 from stage 2
+    grad: np.ndarray | None  # same shape as data, filled by backward()
     requires_grad: bool
-    _parents: tuple[Tensor, ...]   # inputs that produced this tensor (empty for leaves)
-                                   # (only recorded when some parent requires grad)
+    _parents: tuple[Tensor, ...]  # inputs that produced this tensor (empty for leaves)
+    # (only recorded when some parent requires grad)
     _backward: Callable[[], None]  # pushes self.grad into each parent's .grad
-    _op: str                       # "add", "matmul", ... for debugging / graph printing
+    _op: str  # "add", "matmul", ... for debugging / graph printing
 ```
 
 Key decisions:
@@ -156,3 +156,95 @@ Shape: `reshape`, indexing `t[idx]` (gradient scattered back with `np.add.at`)
 - 76 tests: 43 op gradchecks (incl. broadcast, batched matmul, fancy indexing),
   graph tests (reuse, diamond, 20,000-node chain, no_grad), a composite MLP +
   log-softmax loss gradcheck, and a PyTorch comparison (max error under 1e-10).
+
+---
+
+## Stage 2: Layers + optimizers
+
+### Concepts in one paragraph each
+
+**Module and Parameter.** A `Parameter` is a Tensor that a layer owns and wants trained.
+A `Module` finds its Parameters (and child Modules) by scanning its attributes, so
+`model.parameters()` walks the whole tree. This is how an optimizer gets "every weight in
+the network" without you listing them.
+
+**Weight initialisation.** If weights are too big, activations explode layer by layer;
+too small, they vanish. Sampling from `U(-1/sqrt(fan_in), 1/sqrt(fan_in))` (PyTorch's
+default) keeps the output variance of each layer roughly equal to its input variance.
+
+**Softmax and its Jacobian.** `s = softmax(x)` has Jacobian `diag(s) - s sᵀ`. Its VJP is
+`s * (g - <g, s>)`: one dot product, no n×n matrix.
+
+**Cross-entropy, fused.** `loss = -log softmax(x)[y]`. Combining softmax and log lets us
+use `log_softmax = x - logsumexp(x)` (stable, no `log(0)`), and the gradient simplifies
+to `(softmax(x) - one_hot(y)) / N`. That one line is the gradient behind every classifier.
+
+**im2col.** A 1-D convolution slides a kernel of width K over the input. im2col copies
+every window into a row of a matrix, shape (N, L_out, C·K). Then convolution is *one*
+matrix multiply with the kernels reshaped to (C·K, C_out). Cost: K× more memory. Benefit:
+all the work lands in GEMM, which stage 3 makes fast. The backward of im2col is
+**col2im**, which scatter-adds each window's gradient back to the positions it came from
+(overlapping windows add up). A test checks they are adjoint: `<im2col(x), c> = <x, col2im(c)>`.
+
+**Groups and depthwise convolution.** `groups=G` splits channels into G independent
+blocks. With `groups = C`, each channel gets its own filter (depthwise). Depthwise
+followed by a 1×1 (pointwise) conv is the "depthwise separable" block of the stage 4
+DS-CNN, using roughly K× fewer multiplies than a full conv.
+
+**SGD with momentum.** `v = μv + g; p -= lr·v`. Momentum averages gradients over steps,
+so noise cancels and consistent directions speed up.
+
+**Adam.** Keeps running averages of `g` (m) and `g²` (v), divides `m` by `sqrt(v)`, so
+each parameter gets its own step size. The `1 - βᵗ` terms correct the bias from starting
+m and v at zero.
+
+### Design
+
+```
+src/tinytorch/
+├── nn/
+│   ├── module.py       # Module, Parameter, state_dict, train/eval
+│   ├── layers.py       # Linear, Conv1d, ReLU, Softmax, Flatten, Sequential, manual_seed
+│   └── functional.py   # softmax, log_softmax, cross_entropy, im2col1d, col2im1d, conv1d
+├── optim.py            # Optimizer, SGD, Adam (update rules identical to torch.optim)
+└── data.py             # MNIST download + cache, mini-batch iterator
+examples/train_mnist.py # TinyTorch vs PyTorch on identical init + identical batches
+```
+
+Key decisions:
+
+1. **float32 by default.** Python numbers, lists and int arrays become float32. NumPy
+   float arrays keep their dtype, so gradcheck still runs in float64. A Python scalar in an
+   op takes the tensor's dtype, so `x * 2.0` never silently upcasts.
+2. **Shapes and init mirror PyTorch** (`Linear.weight` is `(out, in)`, `Conv1d.weight` is
+   `(C_out, C_in/groups, K)`), so `state_dict` copies straight into a torch model. The
+   MNIST comparison starts both frameworks from the same weights.
+3. **softmax, log_softmax and cross_entropy are fused ops** with hand-written VJPs, not
+   compositions. Faster, numerically stable, and they are the lesson.
+4. **conv1d is composed from autograd ops** (`im2col` op + reshape/transpose + batched
+   matmul + bias add). Only `im2col` needs a hand-written backward (`col2im`); everything
+   else reuses stage 1. Groups become the batch dimension of the matmul.
+5. **Optimizers own their state** (velocity, m, v, step count) in lists indexed like
+   `params`, and skip parameters whose `.grad` is None.
+
+### Testing
+
+- Gradchecks (float64) for softmax, log_softmax, cross_entropy and conv1d across
+  stride / padding / groups, plus an im2col/col2im adjointness test.
+- PyTorch parity: Linear and Conv1d forward + all grads, cross-entropy loss + grad to 1e-10.
+- SGD (plain, momentum, weight decay) and Adam (default, weight decay, custom betas)
+  follow PyTorch's parameter trajectory for 20 steps to 1e-10.
+- `examples/train_mnist.py` trains an MLP and a small depthwise-separable 1-D CNN in both
+  frameworks from identical weights and identical batches.
+
+### Results (5 epochs, Adam lr 1e-3, batch 128, identical init and batches)
+
+| model | params | TinyTorch test acc | PyTorch test acc | TinyTorch s/epoch | PyTorch s/epoch (1 thread) |
+|---|---|---|---|---|---|
+| MLP 784-128-10 | 101,770 | 96.92% | 96.91% | 0.9 | 0.7 |
+| DS-CNN-1D (rows as channels) | 38,890 | 96.98% | 96.91% | 7.8 | 2.2 |
+
+The loss curves lie on top of each other (`docs/img/mnist_curves.png`). The CNN is ~3.5×
+slower than PyTorch: im2col copies plus NumPy's batched matmul over small group blocks.
+That gap is the motivation for stage 3's C GEMM. Measured on the dev container CPU; rerun
+`python examples/train_mnist.py` to reproduce (numbers go to `docs/results/mnist.json`).

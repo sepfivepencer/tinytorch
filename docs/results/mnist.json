@@ -1,0 +1,16 @@
+{
+  "mlp": {
+    "params": 101770,
+    "tinytorch_test_acc": 0.9692,
+    "pytorch_test_acc": 0.9691,
+    "tinytorch_sec_per_epoch": 0.8739472642000123,
+    "pytorch_sec_per_epoch": 0.6917877815999873
+  },
+  "cnn": {
+    "params": 38890,
+    "tinytorch_test_acc": 0.9698,
+    "pytorch_test_acc": 0.9691,
+    "tinytorch_sec_per_epoch": 7.848699803399984,
+    "pytorch_sec_per_epoch": 2.2293381765999927
+  }
+}
