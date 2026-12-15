@@ -14,6 +14,7 @@ from numbers import Number
 
 import numpy as np
 
+from . import gemm
 from .autograd import is_grad_enabled, topological_order, unbroadcast
 
 Axis = int | tuple[int, ...] | None
@@ -252,7 +253,8 @@ class Tensor:
     # ------------------------------------------------------------------ linear algebra
     def __matmul__(self, other) -> Tensor:
         other = self._lift(other)
-        out = self._make(self.data @ other.data, (self, other), "matmul")
+        # gemm.matmul is np.matmul, or the stage 3 C GEMM if that backend is selected.
+        out = self._make(gemm.matmul(self.data, other.data), (self, other), "matmul")
 
         def _backward():
             a, b, g = self.data, other.data, out.grad
@@ -265,8 +267,8 @@ class Tensor:
             if a.ndim == 1:
                 g = g[..., None, :]
             # C = A B  =>  dL/dA = G B^T,  dL/dB = A^T G
-            ga = g @ np.swapaxes(b2, -1, -2)
-            gb = np.swapaxes(a2, -1, -2) @ g
+            ga = gemm.matmul(g, np.swapaxes(b2, -1, -2))
+            gb = gemm.matmul(np.swapaxes(a2, -1, -2), g)
             self._accumulate(unbroadcast(ga, a2.shape).reshape(a.shape))
             other._accumulate(unbroadcast(gb, b2.shape).reshape(b.shape))
 

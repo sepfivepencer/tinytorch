@@ -13,10 +13,14 @@ dependencies = ["numpy>=1.26"]
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
 ref = ["torch"]  # reference only, used in tests
-examples = ["matplotlib>=3.8", "torch"]
+examples = ["matplotlib>=3.8", "torch", "threadpoolctl>=3", "pillow>=10"]
+audio = ["sounddevice>=0.4"]  # live microphone demo only
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+tinytorch = ["csrc/*.c", "csrc/*.h"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
