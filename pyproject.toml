@@ -11,7 +11,7 @@ license = { text = "MIT" }
 dependencies = ["numpy>=1.26"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["pytest>=8", "ruff>=0.6", "scipy>=1.11"]
 ref = ["torch"]  # reference only, used in tests
 examples = ["matplotlib>=3.8", "torch", "threadpoolctl>=3", "pillow>=10"]
 audio = ["sounddevice>=0.4"]  # live microphone demo only
