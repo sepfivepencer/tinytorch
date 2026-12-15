@@ -6,7 +6,7 @@ import numpy as np
 
 from ..tensor import Tensor
 from . import functional as F
-from .module import Module, Parameter
+from .module import Buffer, Module, Parameter
 
 _rng = np.random.default_rng()
 
@@ -83,6 +83,55 @@ class Softmax(Module):
 
     def forward(self, x: Tensor) -> Tensor:
         return F.softmax(x, self.axis)
+
+
+class BatchNorm1d(Module):
+    """Per-channel normalisation for (N, C) or (N, C, L) inputs, with learnable scale/shift."""
+
+    def __init__(self, num_features: int, momentum: float = 0.1, eps: float = 1e-5):
+        self.num_features, self.momentum, self.eps = num_features, momentum, eps
+        self.weight = Parameter(np.ones(num_features, np.float32))
+        self.bias = Parameter(np.zeros(num_features, np.float32))
+        self.running_mean = Buffer(np.zeros(num_features, np.float32))
+        self.running_var = Buffer(np.ones(num_features, np.float32))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return F.batch_norm(
+            x,
+            self.running_mean.data,
+            self.running_var.data,
+            self.weight,
+            self.bias,
+            training=self.training,
+            momentum=self.momentum,
+            eps=self.eps,
+        )
+
+    def __repr__(self) -> str:
+        return f"BatchNorm1d({self.num_features})"
+
+
+class Dropout(Module):
+    def __init__(self, p: float = 0.5):
+        if not 0 <= p < 1:
+            raise ValueError("dropout probability must be in [0, 1)")
+        self.p = p
+
+    def forward(self, x: Tensor) -> Tensor:
+        return F.dropout(x, self.p, self.training, _rng)
+
+    def __repr__(self) -> str:
+        return f"Dropout(p={self.p})"
+
+
+class GlobalAvgPool1d(Module):
+    """(N, C, L) -> (N, C): average over time. Makes the classifier independent of L."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        return x.mean(axis=-1)
+
+    def __repr__(self) -> str:
+        return "GlobalAvgPool1d()"
 
 
 class Flatten(Module):

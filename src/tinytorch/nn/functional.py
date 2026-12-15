@@ -69,6 +69,69 @@ def cross_entropy(logits: Tensor, target) -> Tensor:
     return out
 
 
+# ---------------------------------------------------------------- normalisation
+def batch_norm(
+    x: Tensor,
+    running_mean: np.ndarray,
+    running_var: np.ndarray,
+    weight: Tensor | None = None,
+    bias: Tensor | None = None,
+    training: bool = True,
+    momentum: float = 0.1,
+    eps: float = 1e-5,
+) -> Tensor:
+    """Batch normalisation over (N, C) or (N, C, L), per channel C.
+
+    Training: normalise with the batch mean/variance and update the running estimates in
+    place (unbiased variance, like PyTorch). Eval: use the running estimates, so the layer
+    becomes a fixed per-channel affine map (which stage 5 folds into the conv before it).
+
+    Fused VJP, with xhat = (x - mean) / std and m = elements per channel:
+        dx = (gamma / std) * (g - mean(g) - xhat * mean(g * xhat))
+    """
+    axes = (0,) if x.ndim == 2 else (0, 2)
+    shape = (1, -1) if x.ndim == 2 else (1, -1, 1)
+    if training:
+        mean = x.data.mean(axis=axes)
+        var = x.data.var(axis=axes)
+        m = x.size // x.shape[1]
+        running_mean *= 1 - momentum
+        running_mean += momentum * mean
+        running_var *= 1 - momentum
+        running_var += momentum * var * m / max(m - 1, 1)
+    else:
+        mean, var = running_mean, running_var
+    inv_std = (1.0 / np.sqrt(var + eps)).astype(x.dtype).reshape(shape)
+    xhat = (x.data - mean.astype(x.dtype).reshape(shape)) * inv_std
+    norm = Tensor._make(xhat, (x,), "batch_norm")
+
+    def _backward():
+        g = norm.grad
+        if training:
+            dx = g - g.mean(axis=axes, keepdims=True)
+            dx -= xhat * (g * xhat).mean(axis=axes, keepdims=True)
+            x._accumulate(dx * inv_std)
+        else:
+            x._accumulate(g * inv_std)
+
+    norm._backward = _backward
+    out = norm
+    if weight is not None:
+        out = out * weight.reshape(shape)
+    if bias is not None:
+        out = out + bias.reshape(shape)
+    return out
+
+
+def dropout(x: Tensor, p: float, training: bool, rng: np.random.Generator) -> Tensor:
+    """Inverted dropout: zero each value with probability p, scale survivors by 1/(1-p),
+    so the expected activation is unchanged and eval mode is the identity."""
+    if not training or p == 0:
+        return x
+    mask = (rng.random(x.shape) >= p).astype(x.dtype) / (1.0 - p)
+    return x * mask
+
+
 # ---------------------------------------------------------------- convolution
 def _out_len(length: int, kernel_size: int, stride: int, padding: int) -> int:
     return (length + 2 * padding - kernel_size) // stride + 1
@@ -138,6 +201,11 @@ def conv1d(
 
     cols = _im2col_op(x, k, stride, padding)  # N, L_out, C_in, K
     l_out = cols.shape[1]
+    if groups == c_in == c_out:
+        # Depthwise: each channel has one K-tap filter. A batched matmul here would be
+        # N*C tiny (L_out x K) @ (K x 1) products; a broadcast multiply + sum is faster.
+        out = (cols * weight.reshape(1, 1, c_out, k)).sum(axis=-1).transpose(0, 2, 1)
+        return out + bias.reshape(1, c_out, 1) if bias is not None else out
     cols = cols.reshape(n, l_out, g, c_in_g * k).transpose(0, 2, 1, 3)  # N, G, L_out, Cg*K
     w = weight.reshape(g, c_out_g, c_in_g * k).transpose(0, 2, 1)  # G, Cg*K, Cout_g
     out = cols @ w  # N, G, L_out, Cout_g   (batched GEMM, broadcast over N)

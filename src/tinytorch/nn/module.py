@@ -19,6 +19,17 @@ class Parameter(Tensor):
         return f"Parameter(shape={self.shape}, dtype={self.dtype})"
 
 
+class Buffer(Tensor):
+    """Module state that is saved in state_dict but not trained (e.g. BatchNorm running
+    statistics). Never requires grad, never returned by parameters()."""
+
+    def __init__(self, data, dtype=np.float32):
+        super().__init__(data, requires_grad=False, dtype=dtype)
+
+    def __repr__(self) -> str:
+        return f"Buffer(shape={self.shape}, dtype={self.dtype})"
+
+
 class Module:
     training: bool = True
 
@@ -46,6 +57,13 @@ class Module:
             elif isinstance(value, Module):
                 yield from value.named_parameters(prefix + name + ".")
 
+    def named_buffers(self, prefix: str = "") -> Iterator[tuple[str, Buffer]]:
+        for name, value in vars(self).items():
+            if isinstance(value, Buffer):
+                yield prefix + name, value
+            elif isinstance(value, Module):
+                yield from value.named_buffers(prefix + name + ".")
+
     def parameters(self) -> Iterator[Parameter]:
         for _, p in self.named_parameters():
             yield p
@@ -62,11 +80,21 @@ class Module:
     def eval(self) -> Module:
         return self.train(False)
 
+    def _state_tensors(self, prefix: str = "") -> dict[str, Tensor]:
+        # Parameters and buffers in attribute order, module by module (like PyTorch).
+        out: dict[str, Tensor] = {}
+        for name, value in vars(self).items():
+            if isinstance(value, Parameter | Buffer):
+                out[prefix + name] = value
+            elif isinstance(value, Module):
+                out.update(value._state_tensors(prefix + name + "."))
+        return out
+
     def state_dict(self) -> dict[str, np.ndarray]:
-        return {name: p.data.copy() for name, p in self.named_parameters()}
+        return {name: t.data.copy() for name, t in self._state_tensors().items()}
 
     def load_state_dict(self, state: dict[str, np.ndarray]) -> None:
-        params = dict(self.named_parameters())
+        params = self._state_tensors()
         if params.keys() != state.keys():
             raise KeyError(f"state_dict keys mismatch: {set(params) ^ set(state)}")
         for name, p in params.items():
