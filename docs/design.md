@@ -351,3 +351,256 @@ ctypes overhead and allocates packing buffers.
 Ideas not done (and why): prefetch instructions and assembly micro-kernels (diminishing
 returns for the lesson), a persistent thread pool (thread start is ~20 µs, which only
 matters for small matrices), parallel B packing.
+
+---
+
+## Stage 4: Wake-word model
+
+### Concepts in one paragraph each
+
+**Fourier transform and the FFT.** The DFT writes a signal of N samples as a sum of N
+sinusoids: `X = F x` with `F[k, n] = exp(-2πi kn / N)`. As a matrix-vector product that
+costs N². The Cooley-Tukey FFT notices that the DFT of N points is two DFTs of N/2
+points (even and odd samples) glued together with "twiddle factors" `w^k`:
+`X[k] = E[k] + w^k O[k]`, `X[k + N/2] = E[k] - w^k O[k]`. Repeating that log₂N times gives
+O(N log N): for N = 512 that is ~4,600 butterflies instead of 262,144 multiply-adds. In
+matrix language, F factors into log₂N sparse matrices times a permutation (bit reversal).
+
+**Spectrogram.** Speech changes every few tens of milliseconds, so we cut the audio into
+overlapping 32 ms frames (hop 20 ms), multiply each by a Hann window (so the frame edges
+do not create fake high frequencies), FFT each frame and keep the power `|X|²`. One second
+becomes a 49 x 257 time-frequency image.
+
+**Mel filterbank.** Humans hear pitch roughly logarithmically: 100 to 200 Hz sounds as big
+a step as 1000 to 2000 Hz. The mel scale `m = 2595 log10(1 + f/700)` captures that.
+40 triangular filters, evenly spaced in mel, form a 40 x 257 matrix; one matmul turns the
+spectrum into 40 perceptual band energies. Then a log, because loudness perception is
+logarithmic too (and it turns a volume change into an additive offset).
+
+**MFCC = DCT of log-mel.** Neighbouring mel bands are highly correlated. The DCT-II is an
+orthonormal basis of cosines; projecting the 40 log-mel values onto it and keeping the
+first 20 coefficients decorrelates and compresses them (the DCT is close to the PCA basis
+for this kind of smooth, correlated data). Output: 20 x 49 per second of audio.
+
+**Depthwise-separable CNN (DS-CNN).** A regular conv with C_in = C_out = 64 and kernel 3
+has 64·64·3 = 12,288 weights. Splitting it into a depthwise conv (one 3-tap filter per
+channel: 192 weights, mixes time) and a pointwise 1x1 conv (64·64 = 4,096 weights, mixes
+channels) costs 4,288: ~3x fewer weights and multiplies for a similar receptive field.
+That is why DS-CNNs dominate tiny on-device keyword spotting (Zhang et al., "Hello
+Edge", 2017).
+
+**Batch normalisation.** Normalises each channel to zero mean / unit variance over the
+batch, then applies a learned scale γ and shift β. It makes training much less sensitive
+to the learning rate. At inference it uses running averages, so it is a fixed per-channel
+affine map, which stage 5 folds into the conv weights for free.
+
+**PCA via SVD.** For a centred data matrix X = U S Vᵀ, the rows of Vᵀ are the
+directions of largest variance and `S²/(n-1)` the variances. Projecting onto the first two
+gives the best 2-D linear view of high-dimensional data (it keeps the most variance).
+We use it to compare the raw MFCCs (980-D) with the network's 64-D embedding.
+
+### Design
+
+```
+src/tinytorch/audio.py    fft, ifft, rfft (packed real trick), hann, frame,
+                          power_spectrogram, hz_to_mel, mel_filterbank, dct_matrix, mfcc,
+                          read_wav / write_wav (16-bit PCM via the stdlib wave module)
+src/tinytorch/nn/         + BatchNorm1d (fused VJP, running stats as Buffers),
+                          Dropout, GlobalAvgPool1d, depthwise fast path in conv1d
+src/tinytorch/kws.py      Speech Commands splits, silence/unknown balancing,
+                          augmentation, Normalizer, ds_cnn(), KWSModel (save/load),
+                          StreamingDetector
+src/tinytorch/linalg.py   PCA via SVD
+examples/train_kws.py     data prep + cached features, training, PyTorch twin, plots
+examples/pca_features.py  2-D PCA of MFCCs vs learned embedding
+examples/wakeword_demo.py live microphone / WAV / synthetic stream demo, GIF renderer
+```
+
+Key decisions:
+
+1. **Task: the standard 12-class Speech Commands v0.02 benchmark** (yes, no, up, down,
+   left, right, on, off, stop, go, plus silence and unknown, each ~10% of a split, the
+   TensorFlow recipe). It makes the accuracy comparable with published numbers, and any
+   of the 10 keywords can act as the wake word (`--wake`). The unknown class is what stops
+   other speech from triggering.
+2. **1-D DS-CNN over time.** MFCC coefficients are channels and the 49 frames are the
+   sequence, so the stage 2 `Conv1d` (with `groups` for depthwise) is all we need. A
+   strided 5-tap conv (20 -> 64 channels, 49 -> 25 frames), 4 depthwise-separable blocks
+   with BatchNorm + ReLU, global average pooling and one Linear layer: 25,484 parameters.
+3. **FFT speed.** A pure radix-2 FFT over 2 million frames took 4 s per 1,000 clips. Two
+   changes made it 3x faster without changing the algorithm's idea: the first 4 butterfly
+   stages are done at once as a 16x16 DFT matmul (BLAS), and the real FFT packs even/odd
+   samples into one half-length complex FFT. The MFCC path runs in complex64.
+4. **Augmentation is precomputed**: the train set is stored clean plus 3 augmented copies
+   (random ±100 ms shift, background noise at a random volume); each epoch every clip
+   uses a random copy. Computing MFCCs on the fly would have cost ~60 s per epoch.
+5. **Normalisation** is per MFCC coefficient, fitted on the train set and saved with the
+   model (and later exported to WakeChip, whose DSP has to apply it).
+6. **Streaming**: every 100 ms the last 1 s window is classified, probabilities are
+   averaged over 3 windows, a keyword fires above 0.7, then is muted for 1 s.
+7. **BatchNorm's backward is fused** (one closed-form VJP) rather than composed from
+   ~10 autograd ops: it is the hottest op in training.
+
+### Testing
+
+- `tests/test_audio.py`: FFT/IFFT/real FFT against `np.fft` for N = 1..1024 and batched
+  input, Parseval, Hann window, framing, a 1 kHz sine lands in FFT bin 32, mel scale
+  round trip, filterbank triangles overlap and sum to 1, DCT orthonormal and equal to
+  `scipy.fft.dct(norm="ortho")`, full MFCC equal to the same pipeline built from
+  `np.fft` + SciPy, WAV round trip.
+- `tests/test_nn_kws.py`: BatchNorm1d gradcheck (train mode, 2-D and 3-D) and PyTorch parity
+  of output, input/weight grads and running statistics over 3 steps; buffers in
+  `state_dict`; inverted dropout; pooling; depthwise fast path gradcheck + PyTorch.
+- `tests/test_kws.py`: split/label logic and silence/unknown balancing on a tiny fake
+  dataset, augmentation, model size, normaliser, save/load round trip, and the streaming
+  detector (fires once per word with odd chunk sizes, respects `--wake`).
+- `tests/test_linalg.py`: PCA equals the covariance eigendecomposition, recovers known
+  axes, inverse transform, deterministic signs.
+
+### Results (`python examples/train_kws.py --epochs 40 --torch`)
+
+Speech Commands v0.02, 12 classes: 38,461 train / 4,629 validation / 5,092 test clips.
+Adam, lr 3e-3 with cosine decay, batch 128, 40 epochs; both frameworks start from the same
+weights and see the same mini-batches.
+
+| model | params | TinyTorch test acc | PyTorch test acc |
+|---|---|---|---|
+| 1-D DS-CNN, 20 MFCC x 49 frames | 25,484 | **95.21%** | 94.89% |
+
+Loss curves overlap (`docs/img/kws_curves.png`); the 0.3 point gap is within run-to-run
+noise (dropout masks differ). One epoch takes ~49 s on the container CPU for both
+frameworks together. Published DS-CNN-S with 2-D convs and 38.6k parameters reports
+94.4% on v0.01 (Zhang et al. 2017), so a 25k-parameter 1-D model at 95% is in the right
+range. Most confusions are the expected ones: "no"/"go", "off"/"up", and keywords vs
+"unknown" (`docs/img/kws_confusion.png`).
+
+PCA (`docs/img/kws_pca.png`): on raw MFCCs the first two components explain only 6% and
+3% of the variance and the classes overlap completely, except silence. On the 64-D
+embedding before the classifier they explain 16% and 15%, and "yes", "no" and silence
+form separate clusters: the network has learned a space where the classes are linearly
+separable, which is exactly what the final Linear layer needs.
+
+Streaming demo (`docs/img/demo.gif`, built from test-set clips in background noise):
+all 5 keywords detected, the 2 unknown words ignored, firing 0.4-0.9 s after each word
+starts (the 3-window smoothing adds ~0.2 s).
+
+![training curves](img/kws_curves.png)
+![PCA](img/kws_pca.png)
+
+---
+
+## Stage 5: Quantization + export for WakeChip
+
+### Concepts in one paragraph each
+
+**Affine quantization.** Map a real range [lo, hi] onto the 256 integers of int8 with
+`real = scale · (q - zero_point)`. `scale` is the step size; `zero_point` is the integer
+that means real 0. We always widen the range to include 0, so 0 is exact: zero padding
+and ReLU then cost nothing. Rounding error per value is at most `scale / 2`.
+
+**Symmetric per-channel weights.** Weights get `zero_point = 0` (so the inner loop is a
+plain `x · w` multiply-add) and one scale per output channel. Per-channel matters after
+BatchNorm folding: γ/σ can differ 100x between channels, and a single scale for the whole
+tensor would round the small channels to almost nothing.
+
+**Integer-only inference.** With x and w quantized, a conv output is
+`y = s_x s_w Σ (x_q - zp_x) w_q + b`. The sum runs entirely in integers (int8 x int8
+products, int32 accumulator), and the bias is pre-quantized to int32 with scale
+`s_x s_w`. The only real number left is the rescale `M = s_x s_w / s_y`, applied once per
+output. Hardware has no floats, so M becomes a fixed-point pair: `M ≈ m0 · 2^-shift` with
+m0 a 31-bit integer, computed as `(acc · m0 + 2^(shift-1)) >> shift` in 64-bit integers.
+
+**Calibration.** Activations need ranges too, but they depend on the input. We run the
+float model on 1,000 training clips and record each layer's range: either the min/max,
+or the 0.01 / 99.99 percentiles, which ignores a handful of extreme values so the 256
+levels are not wasted on them.
+
+**BatchNorm folding.** In eval mode BN is `γ (x - μ)/σ + β` per channel: an affine map,
+so it can be absorbed into the conv before it: `w' = w γ/σ`, `b' = (b - μ) γ/σ + β`. One
+layer fewer, and the quantizer sees the weights that are actually used.
+
+**SQNR.** Signal-to-quantization-noise ratio, `10 log10(Σx² / Σ(x - x̂)²)` in dB. Each
+bit of precision is worth ~6 dB; a well-used int8 range gives ~40 dB. Measuring it per
+layer shows where the error comes from and how it accumulates through the network.
+
+### Design
+
+```
+src/tinytorch/quant.py       fold (BN folding), float_forward, calibrate, choose_qparams,
+                             quantize_weights, quantize_multiplier, requantize, sqnr_db,
+                             quantize -> QModel (integer-only run())
+src/tinytorch/wakechip.py    .wkch writer / reader (format spec in its docstring), C runner
+src/tinytorch/csrc/wakechip.c  reference runtime in C99: no floats, no malloc
+examples/quantize_kws.py     accuracy of every variant, bit sweep, per-layer SQNR, export
+```
+
+Key decisions:
+
+1. **Integer-only, not "fake quant".** `QModel.run` computes exactly what the chip will:
+   int8 activations, int32 accumulators, fixed-point requantization with round-half-up.
+   The reported int8 accuracy is the accuracy of that integer program.
+2. **Weights symmetric per channel, activations asymmetric per tensor.** Activations after
+   ReLU are all ≥ 0, so an asymmetric range (zero point -128) gives them all 256 levels
+   instead of 128.
+3. **ReLU and padding are free.** ReLU is a clamp at `zero_point`, and zero padding becomes
+   "skip this tap" after subtracting the input zero point.
+4. **Global average pooling keeps its input scale**, so it is a sum and a rounded integer
+   division, with no multiplier.
+5. **Scales are rounded to float32 when chosen**, because that is how the file stores them:
+   the Python model and the exported file can never disagree.
+6. **A C reference runtime** reads the binary file and runs it. Tests require it to be
+   bit-identical to the Python integer model, so the format spec, the writer and the
+   integer maths are all checked against an independent implementation. It verifies
+   magic, version, size, CRC-32 and every layer shape before running.
+7. **The front end is part of the file**: MFCC settings and the per-coefficient
+   normalisation, so WakeChip's DSP produces the same input the model was trained on.
+
+### File format (WakeChip v1, little-endian)
+
+Header (32 B: magic `WKCH`, version, layer count, input shape, classes, input scale and
+zero point, file size), front end (MFCC config + normalisation mean/std), one record per
+layer (type, fused-ReLU flag, shape, stride, padding, groups, zero points, scales, int8
+weights padded to 4 bytes, int32 bias, int32 multiplier, int32 shift per output channel),
+and a CRC-32 footer. Full byte layout: `src/tinytorch/wakechip.py`.
+
+### Testing
+
+- `tests/test_quant.py`: BN folding reproduces the float network; 0 is exact for any
+  range; weight error ≤ scale/2; per-channel beats per-tensor on uneven channels; ~6 dB
+  per bit; fixed-point multipliers accurate to 2⁻³⁰; `requantize` equals exact Python-int
+  arithmetic; per-layer SQNR > 20 dB and > 90% argmax agreement on a random network;
+  integer average pool rounding; export/load round trip; CRC catches corruption; the C
+  runtime is bit-exact and rejects corrupted files.
+
+### Results (`python examples/quantize_kws.py`, 5,092 test clips)
+
+| model | test accuracy |
+|---|---|
+| float32 (TinyTorch) | 95.21% |
+| float32, BatchNorm folded | 95.21% |
+| int8 per-channel weights, min/max calibration | 94.89% |
+| int8 per-tensor weights, min/max calibration | 94.93% |
+| **int8 per-channel weights, percentile calibration (exported)** | **94.93%** |
+| int8 per-tensor weights, percentile calibration | 95.17% |
+| C runtime on the exported file | 94.93% (bit-exact with Python on all clips) |
+
+The int8 model loses 0.28 points and agrees with the float model on 99.4% of clips. The
+differences between the four int8 variants (≤ 0.3 points, ~14 clips) are within noise on
+this test set, even though per-channel weights have 3-12 dB higher SQNR on every layer.
+The model is robust because each layer's error is far below the signal: weights at 42-53
+dB, activations at 25-34 dB.
+
+Weight precision sweep (activations kept at int8): 8 bits 94.93%, 7: 94.84%, 6: 94.82%,
+5: 94.82%, 4: 93.13%, 3: 75.47%. Five-bit weights would be essentially free; below 4 bits
+post-training quantization breaks down and would need quantization-aware training.
+
+Activation SQNR falls from 37 dB at the input to ~25 dB after the 8th conv: each layer adds
+its own rounding noise and the noise accumulates, the classic argument for keeping
+networks for int8 hardware shallow or re-calibrating per layer.
+
+Deployment numbers: the `.wkch` file is **32,000 bytes** (24,320 bytes of int8 weights)
+vs 101,936 bytes of float32 parameters (3.2x smaller), 589,568 multiply-accumulates per
+1 s window, and the unoptimised scalar C runtime takes 1.2 ms per window on the dev CPU.
+
+![SQNR per layer](img/quant_sqnr.png)
+![accuracy vs bits](img/quant_bits.png)
