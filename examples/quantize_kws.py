@@ -151,7 +151,8 @@ def plot(res: dict) -> None:
     a1.bar(x + 0.2, wt, 0.38, color=_style.COLORS[1], label="per-tensor")
     a1.set_xticks(x, names, rotation=45, ha="right")
     a1.set(title="int8 weight SQNR by layer (dB, higher is better)", ylabel="dB")
-    a1.legend()
+    a1.set_ylim(0, 62)
+    a1.legend(loc="upper center", ncol=2)
     a2.plot(x, lay["activation_sqnr_db"], marker="o", color=_style.COLORS[0])
     a2.set_xticks(x, names, rotation=45, ha="right")
     a2.set(title="activation SQNR through the int8 network (dB)", ylabel="dB")
@@ -161,8 +162,9 @@ def plot(res: dict) -> None:
     fig.savefig(ROOT / "docs" / "img" / "quant_sqnr.png")
 
     fig, ax = plt.subplots(figsize=(5.6, 3.6))
-    b = sorted(int(k) for k in res["weight_bits"])
-    accs = [100 * res["weight_bits"][k] for k in b]
+    wb = {int(k): v for k, v in res["weight_bits"].items()}  # JSON keys are strings
+    b = sorted(wb)
+    accs = [100 * wb[k] for k in b]
     ax.plot(b, accs, marker="o", color=_style.COLORS[0], label="int-N weights, int8 activations")
     ax.axhline(100 * res["float32_acc"], ls="--", color=_style.MUTED, lw=1.5)
     ax.text(b[0], 100 * res["float32_acc"] + 0.6, "float32", color=_style.MUTED, fontsize=9)
